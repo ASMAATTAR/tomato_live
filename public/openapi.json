@@ -1,0 +1,592 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Tomato Live API",
+    "version": "1.0.0",
+    "description": "Order dispatch, rider location ingestion, payments, and live tracking. Dispatch batches compatible orders from one restaurant, prioritizes locally high-pressure zones, and applies shared API rate limits. Rate-limit errors return 429 with Retry-After. All API responses are JSON except the SSE tracking stream."
+  },
+  "servers": [{ "url": "/" }],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "Use the JWT token returned by POST /api/eval/actors or your authenticated actor."
+      }
+    },
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      },
+      "Location": {
+        "type": "object",
+        "required": ["lat", "lng"],
+        "properties": {
+          "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+          "lng": { "type": "number", "minimum": -180, "maximum": 180 }
+        }
+      },
+      "OrderResponse": {
+        "type": "object",
+        "required": ["id", "status", "total"],
+        "properties": {
+          "id": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"]
+          },
+          "total": { "type": "number", "minimum": 0, "description": "Order total in INR" }
+        }
+      },
+      "OrderDetails": {
+        "allOf": [
+          { "$ref": "#/components/schemas/OrderResponse" },
+          {
+            "type": "object",
+            "properties": {
+              "paid": { "type": "boolean" },
+              "rider_id": { "type": "string", "nullable": true },
+              "dispatch_state": {
+                "type": "string",
+                "enum": ["QUEUED", "PROCESSING", "OFFERED", "DONE"],
+                "nullable": true,
+                "description": "OFFERED means a rider has a temporary offer; rider_id is set only after acceptance."
+              },
+              "delivery_location": { "$ref": "#/components/schemas/Location" }
+            }
+          }
+        ]
+      },
+      "CreateOrderRequest": {
+        "type": "object",
+        "required": ["restaurant_id", "total", "delivery_location"],
+        "properties": {
+          "restaurant_id": { "type": "string" },
+          "total": { "type": "number", "minimum": 0, "description": "Order total in INR" },
+          "delivery_location": { "$ref": "#/components/schemas/Location" },
+          "pickup_location": { "$ref": "#/components/schemas/Location" }
+        }
+      },
+      "OrderStatusRequest": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["READY", "PICKED_UP", "DELIVERED", "CANCELLED"]
+          }
+        }
+      },
+      "RiderLocationRequest": {
+        "$ref": "#/components/schemas/Location"
+      },
+      "Offer": {
+        "type": "object",
+        "required": ["offer_id", "order_id"],
+        "properties": {
+          "offer_id": { "type": "string" },
+          "order_id": { "type": "string" }
+        }
+      },
+      "OfferList": {
+        "type": "object",
+        "required": ["offers"],
+        "properties": {
+          "offers": { "type": "array", "items": { "$ref": "#/components/schemas/Offer" } }
+        }
+      },
+      "EvalActorsRequest": {
+        "type": "object",
+        "required": ["riders", "restaurants", "customers", "near"],
+        "properties": {
+          "riders": { "type": "integer", "minimum": 0 },
+          "restaurants": { "type": "integer", "minimum": 0 },
+          "customers": { "type": "integer", "minimum": 0 },
+          "near": { "$ref": "#/components/schemas/Location" },
+          "rider_capacity": { "type": "integer", "minimum": 1, "default": 2 }
+        }
+      },
+      "EvalRider": {
+        "type": "object",
+        "required": ["id", "token", "capacity"],
+        "properties": {
+          "id": { "type": "string" },
+          "token": { "type": "string" },
+          "capacity": { "type": "integer", "minimum": 1 }
+        }
+      },
+      "EvalActor": {
+        "type": "object",
+        "required": ["id", "token"],
+        "properties": {
+          "id": { "type": "string" },
+          "token": { "type": "string" }
+        }
+      },
+      "EvalActorsResponse": {
+        "type": "object",
+        "required": ["riders", "restaurants", "customers"],
+        "properties": {
+          "riders": { "type": "array", "items": { "$ref": "#/components/schemas/EvalRider" } },
+          "restaurants": { "type": "array", "items": { "$ref": "#/components/schemas/EvalActor" } },
+          "customers": { "type": "array", "items": { "$ref": "#/components/schemas/EvalActor" } }
+        }
+      },
+      "DemoWorkspaceResponse": {
+        "type": "object",
+        "required": ["riders", "restaurants", "customers", "admin"],
+        "properties": {
+          "riders": { "type": "array", "items": { "$ref": "#/components/schemas/EvalRider" } },
+          "restaurants": { "type": "array", "items": { "$ref": "#/components/schemas/EvalActor" } },
+          "customers": { "type": "array", "items": { "$ref": "#/components/schemas/EvalActor" } },
+          "admin": { "$ref": "#/components/schemas/EvalActor" }
+        }
+      },
+      "PaymentSucceededEvent": {
+        "type": "object",
+        "required": ["id", "type", "data"],
+        "properties": {
+          "id": { "type": "string" },
+          "type": { "type": "string", "enum": ["payment.succeeded"] },
+          "data": {
+            "type": "object",
+            "required": ["order_id", "amount"],
+            "properties": {
+              "order_id": { "type": "string" },
+              "amount": { "type": "number", "minimum": 0 }
+            }
+          }
+        }
+      },
+      "TrackingEvent": {
+        "type": "object",
+        "required": ["order_id", "status", "rider_location", "eta_seconds"],
+        "properties": {
+          "order_id": { "type": "string" },
+          "status": { "type": "string" },
+          "rider_location": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "lat": { "type": "number" },
+              "lng": { "type": "number" }
+            }
+          },
+          "eta_seconds": { "type": "integer", "nullable": true }
+        }
+      },
+      "SupportToolCall": {
+        "type": "object",
+        "required": ["name", "arguments"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["get_order", "get_tracking", "get_dispatch_diagnostics", "classify_delay"]
+          },
+          "arguments": {
+            "type": "object",
+            "required": ["order_id"],
+            "properties": { "order_id": { "type": "string" } }
+          }
+        }
+      },
+      "DelayClassification": {
+        "type": "object",
+        "required": ["category", "summary", "secondsInStatus", "evidence"],
+        "properties": {
+          "category": {
+            "type": "string",
+            "enum": [
+              "PAYMENT_PENDING",
+              "RESTAURANT_PREPARATION",
+              "DISPATCH_QUEUED",
+              "NO_AVAILABLE_RIDER_IN_RADIUS",
+              "RIDER_OFFER_TIMEOUTS",
+              "RIDER_ASSIGNED_AWAITING_PICKUP",
+              "RIDER_LOCATION_STALE",
+              "DELIVERY_IN_PROGRESS",
+              "DELIVERED",
+              "CANCELLED"
+            ]
+          },
+          "summary": { "type": "string" },
+          "secondsInStatus": { "type": "integer", "minimum": 0 },
+          "evidence": { "type": "object", "additionalProperties": true }
+        }
+      },
+      "SupportResponse": {
+        "type": "object",
+        "required": ["answer", "order_status", "tools_used", "tool_calls"],
+        "properties": {
+          "answer": { "type": "string" },
+          "order_status": { "type": "string" },
+          "tools_used": { "type": "array", "items": { "type": "string" } },
+          "tool_calls": { "type": "array", "items": { "$ref": "#/components/schemas/SupportToolCall" } },
+          "delay_reason": { "type": "string" },
+          "delay_classification": { "$ref": "#/components/schemas/DelayClassification" },
+          "rider_location": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "lat": { "type": "number" },
+              "lng": { "type": "number" }
+            }
+          },
+          "eta_seconds": { "type": "integer", "nullable": true }
+        }
+      }
+    },
+    "parameters": {
+      "OrderId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string" }
+      },
+      "RiderId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string" }
+      },
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "description": "Unique per customer request. Reusing a key returns the existing order.",
+        "schema": { "type": "string", "minLength": 1 }
+      }
+    },
+    "responses": {
+      "OrderCreated": {
+        "description": "Order created",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OrderResponse" } } }
+      },
+      "OrderUpdated": {
+        "description": "Order state returned",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OrderResponse" } } }
+      },
+      "BadRequest": {
+        "description": "Invalid input",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "Unauthorized": {
+        "description": "Authentication is required or invalid",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "NotFound": {
+        "description": "Resource not found",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "Conflict": {
+        "description": "State conflict or replayed event",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "RateLimited": {
+        "description": "The request budget was exceeded; wait for the Retry-After interval before retrying.",
+        "headers": {
+          "Retry-After": {
+            "description": "Seconds until the current rate-limit window resets.",
+            "schema": { "type": "integer" }
+          }
+        },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      }
+    }
+  },
+  "paths": {
+    "/api/dispatch/health": {
+      "get": {
+        "summary": "Check whether the asynchronous dispatch worker is running",
+        "responses": {
+          "200": {
+            "description": "Worker heartbeat status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["online", "last_seen_at"],
+                  "properties": {
+                    "online": { "type": "boolean" },
+                    "last_seen_at": { "type": "string", "nullable": true, "format": "date-time" }
+                  }
+                },
+                "example": { "online": true, "last_seen_at": "2025-01-01T00:00:00.000Z" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/orders": {
+      "get": {
+        "summary": "List orders visible to the authenticated actor",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Orders visible to the role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["orders"],
+                  "properties": {
+                    "orders": { "type": "array", "items": { "$ref": "#/components/schemas/OrderDetails" } }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      },
+      "post": {
+        "summary": "Create an idempotent order",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateOrderRequest" } } }
+        },
+        "responses": {
+          "201": { "$ref": "#/components/responses/OrderCreated" },
+          "200": {
+            "description": "An order already exists for this customer and idempotency key",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OrderResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/orders/{id}": {
+      "get": {
+        "summary": "Get order details",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/OrderId" }],
+        "responses": {
+          "200": {
+            "description": "Order details",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OrderDetails" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/orders/{id}/status": {
+      "post": {
+        "summary": "Apply a legal order status transition",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/OrderId" }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OrderStatusRequest" } } }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/OrderUpdated" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/riders/{id}/location": {
+      "post": {
+        "summary": "Ingest a rider location ping",
+        "description": "Send rider coordinates approximately every five seconds. Locations older than 60 seconds are treated as offline.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/RiderId" }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RiderLocationRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Location stored",
+            "content": { "application/json": { "schema": { "type": "object", "required": ["ok"], "properties": { "ok": { "type": "boolean", "enum": [true] } } } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/riders/{id}/offers": {
+      "get": {
+        "summary": "List pending offers for a rider",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/RiderId" }],
+        "responses": {
+          "200": {
+            "description": "Pending, unexpired offers",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OfferList" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/riders/{id}/offers/{offerId}/accept": {
+      "post": {
+        "summary": "Accept a rider offer",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/RiderId" },
+          { "name": "offerId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "$ref": "#/components/responses/OrderUpdated" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/orders/{id}/track": {
+      "get": {
+        "summary": "Subscribe to order tracking updates",
+        "description": "Authenticated SSE. The server emits an immediate `tracking` event, then updates about once per second. See README for a curl example and event format.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/OrderId" }],
+        "responses": {
+          "200": {
+            "description": "Server-Sent Events stream",
+            "content": {
+              "text/event-stream": {
+                "schema": { "type": "string" },
+                "example": "event: tracking\ndata: {\"order_id\":\"ord_example\",\"status\":\"READY\",\"dispatch_state\":\"OFFERED\",\"rider_location\":null,\"eta_seconds\":null}\n\n"
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/payments/webhook": {
+      "post": {
+        "summary": "Process a signed payment success webhook",
+        "description": "HMAC-SHA256 signature is computed over `<t>.<raw request body>` using STRIPE_WEBHOOK_SECRET (or WEBHOOK_SECRET). The timestamp must be within five minutes. Configure the challenge secret as `whsec_aiopen_r2_test`.",
+        "parameters": [{
+          "name": "X-Signature",
+          "in": "header",
+          "required": true,
+          "description": "Format: `t=<unix seconds>,v1=<lowercase hex HMAC-SHA256>`.",
+          "schema": { "type": "string", "example": "t=1730000000,v1=<hex-digest>" }
+        }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PaymentSucceededEvent" } } }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/OrderUpdated" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": {
+            "description": "Invalid, missing, or stale webhook signature",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/eval/actors": {
+      "post": {
+        "summary": "Create evaluation actors",
+        "description": "Test hook. Enable with ENABLE_EVAL_ACTORS=true. Returns JWTs for each created actor.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EvalActorsRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Created actor sets",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EvalActorsResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": {
+            "description": "Evaluation actor creation is disabled",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/eval/demo-workspace": {
+      "post": {
+        "summary": "Create or reuse the stable demo workspace",
+        "description": "Enabled by ENABLE_EVAL_ACTORS=true. Reuses the same demo actors across page loads so orders and offers remain visible to the workspace.",
+        "responses": {
+          "200": {
+            "description": "Demo actor set with JWTs",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DemoWorkspaceResponse" } } }
+          },
+          "403": {
+            "description": "Demo workspace creation is disabled",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/support/ask": {
+      "post": {
+        "summary": "Ask about an order's location or delay",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["order_id", "question"],
+                "properties": {
+                  "order_id": { "type": "string" },
+                  "question": { "type": "string" },
+                  "intent": {
+                    "type": "string",
+                    "enum": ["ask", "classify_delay"],
+                    "description": "classify_delay is restricted to admins."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Grounded answer with the tools actually invoked. Admin delay queries also include delay_classification and evidence.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SupportResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": {
+            "description": "Operational delay classification is admin-only",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    }
+  }
+}
